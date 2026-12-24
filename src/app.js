@@ -277,7 +277,33 @@ var auth = (function () {
   }
   // 這個錯誤是不是「要（重新）啟用」
   function needsLogin(code) { return code === 'NO_TOKEN' || code === 'BAD_TOKEN'; }
-  return { modeOf: modeOf, withToken: withToken, conflicts: conflicts, storeChoices: storeChoices, needsLogin: needsLogin };
+  // 要不要刪手機上的憑證：只有 BAD_TOKEN（後端設定正常、這張憑證確定不對）才刪；
+  // CONFIG_BROKEN（後端設定有問題）、網路錯誤、伺服器錯誤、其他代碼一律不刪（2026-12-24 第二輪）
+  function dropsToken(code) { return code === 'BAD_TOKEN'; }
+  // 開頁 bootstrap 回的 auth 欄 → {drop 刪憑證, ask 開啟用畫面, config 後端設定有問題}
+  function bootVerdict(a, hasToken) {
+    var st = a && a.token, who = (a && a.store) || '';
+    if (st === 'config') return { drop: false, ask: false, config: true };   // 輸碼也沒用，等主管修好；憑證留著
+    if (st === 'bad') return { drop: !!hasToken, ask: true, config: false };
+    return { drop: false, ask: !who, config: false };                           // ok／none／沒給：沒有店別才開啟用畫面，不刪
+  }
+  // 送佇列時被這兩種擋下：移到「被擋清單」、接著送後面的；其他失敗（網路、伺服器、還沒啟用、設定有問題）留在原地等重送
+  function parks(code) { return code === 'STORE_MISMATCH' || code === 'VOID_OTHER'; }
+  function parkEntry(job, err, at) { return { job: job, code: err && err.code, msg: String((err && err.message) || ''), at: at }; }
+  // 被擋清單 → 同步列文字（沒有被擋的＝空字串）
+  function blockedText(blocked) {
+    if (!blocked || !blocked.length) return '';
+    var mis = 0, voids = 0;
+    blocked.forEach(function (b) { if (b && b.code === 'VOID_OTHER') voids++; else mis++; });
+    var why = [];
+    if (mis) why.push(mis + ' 筆是別家店的資料');
+    if (voids) why.push(voids + ' 筆要作廢的不是本店紀錄');
+    return '有 ' + blocked.length + ' 筆被擋下沒送出（' + why.join('、') + '），資料都還在手機裡，請找主管';
+  }
+  // 再試一次／重新啟用成功：被擋的照原本順序放回佇列最前面；還是被擋就會再移回被擋清單（不會刪任何一筆）
+  function unpark(pending, blocked) { return (blocked || []).map(function (b) { return b.job; }).concat(pending || []); }
+  return { modeOf: modeOf, withToken: withToken, conflicts: conflicts, storeChoices: storeChoices, needsLogin: needsLogin,
+    dropsToken: dropsToken, bootVerdict: bootVerdict, parks: parks, parkEntry: parkEntry, blockedText: blockedText, unpark: unpark };
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
@@ -315,6 +341,10 @@ var store = {
   K_AUTH_STORE: 'mztloss.authStore',
   K_AUTH_MODE: 'mztloss.authMode',
   get: function (k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
+  // 被店別檢查擋下的待送（STORE_MISMATCH／VOID_OTHER）：不刪，等主管處理或重新啟用後再送（只有後端開了 enforce 才會有）
+  K_BLOCKED: 'mztloss.blocked',
+  blocked: function () { return store.read(store.K_BLOCKED); },
+  saveBlocked: function (v) { return store.write(store.K_BLOCKED, v); },
   set: function (k, v) { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); return true; } catch (e) { return false; } }
 };
 
@@ -359,6 +389,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
   var items = store.items();
   var records = store.loss();
   var pending = store.queue();   // 還沒送上雲端的動作
+  var blocked = store.blocked(); // 被店別檢查擋下、移到旁邊的動作（off 時永遠是空的）
   var picked = null;      // 目前選中的成本表品項
   var newMode = false;    // 打了成本表沒有的品名
   var editingName = null; // 成本設定頁正在編輯哪一筆
@@ -490,6 +521,10 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       store.set(store.K_AUTH, d.token);
       store.set(store.K_AUTH_STORE, d.store);
       if (d.mode) setAuthMode(d.mode);
+      if (blocked.length) {   // 換了身分：被擋的放回佇列再送一次（boot 最後會 flush）
+        pending = auth.unpark(pending, blocked); blocked = [];
+        store.saveQueue(pending); store.saveBlocked(blocked);
+      }
       closePick();
       if (d.store === AUTH_HQ) { askStore(true); toast('已用總部身分啟用'); }   // 總部：再選這支手機平常記哪一家
       else { applyStore(d.store); renderToday(); fillStoreSelect(); toast('已啟用：' + (STORE_LABEL[d.store] || d.store)); }
@@ -503,7 +538,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
 
   // 任何一個請求被「還沒啟用／啟用失效」擋下：記住後端已經在擋，開啟用畫面
   api.onLoginNeeded = function (code) {
-    if (code === 'BAD_TOKEN') { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }
+    if (auth.dropsToken(code)) { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }
     setAuthMode('enforce');
     if ($('store-pick').hidden || pickKind !== 'auth' || $('auth-skip').hidden === false) askAuth(false);
   };
@@ -517,11 +552,12 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
   function syncUI(justSynced) {
     var bar = $('sync');
     var btn = $('sync-btn');
+    var btxt = auth.blockedText(blocked);   // off 時永遠是空字串
     if (pending.length) {
       bar.hidden = false;
       bar.className = 'sync';
       btn.textContent = '立即重送';
-      $('sync-text').textContent = '有 ' + pending.length + ' 筆還沒上傳' + (flushing ? '，上傳中…' : '');
+      $('sync-text').textContent = '有 ' + pending.length + ' 筆還沒上傳' + (flushing ? '，上傳中…' : '') + (btxt ? '；另' + btxt : '');
       return;
     }
     // 沒抓到雲端資料一定要說出來——安靜地顯示舊快取，現場會以為別人登記的不見了
@@ -530,6 +566,13 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       bar.className = 'sync bad';
       btn.textContent = booting ? '連線中…' : '重新連線';
       $('sync-text').textContent = '沒連上雲端，畫面是舊資料';
+      return;
+    }
+    if (btxt) {
+      bar.hidden = false;
+      bar.className = 'sync bad';
+      btn.textContent = '再試一次';
+      $('sync-text').textContent = btxt;
       return;
     }
     if (justSynced) {
@@ -568,6 +611,15 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       syncUI(true);
     }).catch(function (err) {
       flushing = false;
+      if (auth.parks(err && err.code)) {   // 別家店的資料／不是本店的作廢：移到被擋清單，後面本店的繼續送
+        blocked.push(auth.parkEntry(pending.shift(), err, new Date().toISOString()));
+        store.saveBlocked(blocked);         // 先存被擋清單再存佇列：中途當掉頂多重送一次（id 防重），不會少一筆
+        store.saveQueue(pending);
+        if (!silent) toast('有 1 筆被擋下、先移到旁邊：' + err.message, true);
+        if (pending.length) return flush(silent);
+        syncUI();
+        return;
+      }
       syncUI();
       if (!silent) toast('上傳失敗：' + err.message, true);
     });
@@ -575,6 +627,10 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
 
   $('sync-btn').addEventListener('click', function () {
     if (syncFailed) { if (!booting) boot(); return; }
+    if (!pending.length && blocked.length) {   // 只剩被擋的：放回佇列再送一次（還是被擋就再移回來）
+      pending = auth.unpark(pending, blocked); blocked = [];
+      store.saveQueue(pending); store.saveBlocked(blocked);
+    }
     flush(false);
   });
   window.addEventListener('online', function () { if (syncFailed) boot(); else flush(true); });
@@ -593,9 +649,11 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       }
       if (m !== 'off') {
         var who = d.auth.store || '';
-        if (!who && store.get(store.K_AUTH)) { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }   // 憑證失效
+        var v = auth.bootVerdict(d.auth, !!store.get(store.K_AUTH));
+        if (v.drop) { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }   // 後端確定這張憑證無效才刪
         if (who && who !== AUTH_HQ && who !== STORE_NAME) { applyStore(who); fillStoreSelect(); renderToday(); }    // 店別以憑證為準
-        if (!who && $('store-pick').hidden) askAuth(m === 'log');
+        if (v.ask && $('store-pick').hidden) askAuth(m === 'log');
+        if (v.config) toast('耗損登記的系統設定有問題（不是手機的問題），手機上的啟用與資料都留著，請稍後再試', true);
       }
       items = d.items || [];
       store.saveItems(items);
@@ -612,10 +670,11 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       if (document.querySelector('.page.is-on').id === 'page-stat') renderStat();
       syncFailed = false; booting = false;
       syncUI();
-    }).catch(function () {
+    }).catch(function (err) {
       // 離線、逾時或後端還沒授權：本機快取照用，但畫面要講明白這不是最新的
       syncFailed = true; booting = false;
       syncUI();
+      if (err && err.code === 'CONFIG_BROKEN') toast(err.message, true);   // 設定有問題：講明白不是手機的錯（憑證沒刪）
     });
     flush(true);
   }

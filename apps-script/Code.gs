@@ -225,26 +225,38 @@ function fmtDate_(v) {
  * off（沒設或空白，預設）：完全照舊，一個字都不差（handleCore_ 就是原本的 handle_）。
  * log：照舊放行，但把「到了 enforce 會被擋」的請求寫一行 console（server.log），並開放 authLogin 讓手機先啟用。
  * enforce：沒有有效裝置憑證的寫入／作廢／讀取一律擋；裝置憑證只能動自己那家店。
- * 其他非空白值一律當 enforce（打錯字不會變成不檢查）。
+ * 其他非空白值一律當 enforce（打錯字不會變成不檢查；寫 0、false 也是 enforce，要關請寫 off 或留空）。
  * 憑證：每店一組通行碼（LOSS_STORE_PASSCODES，JSON：{"墨竹亭光復":"…"}；總部 LOSS_HQ_PASSCODE），
  *   手機輸入一次換到裝置憑證（店別＋簽發時間＋以該店通行碼簽章），之後每個請求帶在 req.auth。
  *   換掉某店通行碼＝那家店所有手機的憑證一起失效（手機掉了就換碼）。
- * 本機直連（e.clientIp 是 127.x／::1，＝營運系統代轉，它自己已做店別檢查）不受影響。
- * 通行碼與憑證絕不回傳、絕不寫進 log。 */
+ * 第二輪（2026-12-24 審查必修）：
+ *   1. 通行碼設定讀不懂（不是 JSON、不是物件、空白）或憑證那家店沒設碼：回 CONFIG_BROKEN（不是 BAD_TOKEN），
+ *      前端看到這個不刪手機上的憑證；伺服器 log 寫一行原因（不印值）。BAD_TOKEN 只留給「設定正常、這張憑證確定不對」。
+ *   2. 連錯鎖定改成「來源＋店別」各 5 次；另有來源合計 8 次的上限（防一家一家輪流猜）。啟用成功清掉該來源的兩種計數。
+ *   3. 本機直連放行（營運系統代轉）改成「不成立就擋」：要 LOSS_LOCAL_TRUST=on 才放行；
+ *      本機路徑上一出現手機憑證或啟用請求＝「經 Funnel 的請求被當成本機」的證據 → 本機放行自動暫停 6 小時並寫 log。
+ *      bootstrap 回的 auth.src（local／remote）給上線檢查用：從外網經 Funnel 送 bootstrap 一定要看到 remote。
+ * 通行碼與憑證絕不回傳、絕不寫進 log；log 也不記 IP（只記雜湊前 8 碼）。 */
 
 var AUTH_HQ = '*';                       // 總部憑證的店別值：可看、可作廢全部店
 var AUTH_ACTIONS = { bootstrap: 1, saveItem: 1, addLoss: 1, voidLoss: 1, listLoss: 1 };
-var AUTH_FAIL_MAX = 5;                   // 同一來源連錯 5 次
-var AUTH_FAIL_SEC = 900;                 // 鎖 15 分鐘
+var AUTH_STORES = ['墨竹亭光復', '墨竹亭金山', '墨竹亭六張犁', '墨竹亭美村', '墨竹亭瑞光', '墨竹亭文心'];   // 與前端 STORES 相同；只用來分辨「沒設碼的店」與「亂寫的店名」
+var AUTH_FAIL_MAX = 5;                   // 同一來源、同一家店連錯 5 次
+var AUTH_FAIL_SRC_MAX = 8;               // 同一來源（不分店）合計錯 8 次
+var AUTH_FAIL_SEC = 900;                 // 鎖 15 分鐘（從最後一次錯起算）
 var AUTH_CODE_MIN = 6;                   // 通行碼至少 6 字，太短視同沒設
+var AUTH_TRIP_SEC = 21600;               // 本機放行自動暫停 6 小時（CacheService 上限）
+var AUTH_TRIP_KEY = 'mztloss-auth-local-suspect';
 
 var AUTH_MSG = {
   NO_TOKEN: '這支手機還沒啟用耗損登記：請重新整理頁面，選店別並輸入店裡的通行碼（還沒送出的資料都留在手機裡，啟用後會自動送出）',
   BAD_TOKEN: '這支手機的啟用已經失效（通行碼可能換過了）：請重新整理頁面，輸入店裡新的通行碼（還沒送出的資料都留在手機裡）',
+  CONFIG_BROKEN: '耗損登記的系統設定有問題（不是手機的問題）：請稍後再試或通知主管。手機上的啟用與還沒送出的資料都留著，不用重新輸入通行碼',
   STORE_MISMATCH: '這筆是別家店的資料，這支手機只能登記自己那家店（資料還留在手機裡，請找主管處理）',
   VOID_OTHER: '這筆不是你們店的紀錄，不能作廢',
-  BAD_CODE: '通行碼不對，請再確認一次（連錯 5 次要等 15 分鐘）',
-  LOCKED: '通行碼輸入錯太多次，請 15 分鐘後再試',
+  BAD_CODE: '通行碼不對，請再確認一次（同一家店連錯 5 次要等 15 分鐘）',
+  LOCKED: '這家店的通行碼在這個網路連錯太多次，請 15 分鐘後再試；急著用可以先關掉 Wi-Fi、改用手機行動網路',
+  LOCKED_SRC: '這個網路輸入通行碼錯太多次，請 15 分鐘後再試；急著用可以先關掉 Wi-Fi、改用手機行動網路',
   NOT_SET: '這家店還沒設定通行碼，請找主管',
   BAD_STORE: '請先選店別'
 };
@@ -257,24 +269,35 @@ function authMode_() {
   return 'enforce';
 }
 
-/** {店別: 通行碼}；總部放在 '*'。設定壞掉或太短＝那家店不能啟用（不會變成誰都能進） */
-function authCodes_() {
+/** 本機直連放行要明確打開（on）；沒設、打錯字＝不放行（本機請求照樣要憑證） */
+function authLocalTrust_() {
+  var v = PropertiesService.getScriptProperties().getProperty('LOSS_LOCAL_TRUST');
+  return String(v === null || v === undefined ? '' : v).trim().toLowerCase() === 'on';
+}
+
+/** 通行碼設定 → {codes:{店別:碼, '*':總部碼}, broken:''|'empty'|'not-json'|'not-object'}。
+ *  單一家店的碼太短或不是字串＝那家店沒設；整串讀不懂＝broken（所有門市憑證回 CONFIG_BROKEN，不會變成誰都能進） */
+function authCfg_() {
   var props = PropertiesService.getScriptProperties();
-  var out = {};
+  var codes = {}, broken = '';
   var raw = props.getProperty('LOSS_STORE_PASSCODES');
-  if (raw) {
-    var obj = null;
-    try { obj = JSON.parse(raw); } catch (e) { console.warn('mztloss-auth LOSS_STORE_PASSCODES 不是 JSON（值不印）'); }
-    if (obj && typeof obj === 'object' && !(obj instanceof Array)) {
-      for (var k in obj) {
-        if (!obj.hasOwnProperty(k) || k === AUTH_HQ) continue;
-        if (typeof obj[k] === 'string' && obj[k].length >= AUTH_CODE_MIN) out[k] = obj[k];
+  if (raw === null || raw === undefined || String(raw).trim() === '') broken = 'empty';
+  else {
+    var obj = null, parsed = false;
+    try { obj = JSON.parse(raw); parsed = true; } catch (e) { broken = 'not-json'; }
+    if (parsed) {
+      if (!obj || typeof obj !== 'object' || obj instanceof Array) broken = 'not-object';
+      else {
+        for (var k in obj) {
+          if (!obj.hasOwnProperty(k) || k === AUTH_HQ) continue;
+          if (typeof obj[k] === 'string' && obj[k].length >= AUTH_CODE_MIN) codes[k] = obj[k];
+        }
       }
     }
   }
   var hq = props.getProperty('LOSS_HQ_PASSCODE');
-  if (typeof hq === 'string' && hq.length >= AUTH_CODE_MIN) out[AUTH_HQ] = hq;
-  return out;
+  if (typeof hq === 'string' && hq.length >= AUTH_CODE_MIN) codes[AUTH_HQ] = hq;
+  return { codes: codes, broken: broken };
 }
 
 function authHex_(bytes) {
@@ -295,15 +318,21 @@ function authIssue_(store, code) {
   return 'v1.' + enc + '.' + issued + '.' + authSign_(enc, issued, code);
 }
 
-/** 驗憑證 → 店別（或 '*'）；不對＝null */
-function authVerify_(token, codes) {
+/** 驗憑證 → {store, state}。state：ok＝有效；bad＝確定無效（格式不對、店名不存在、設定正常但簽章不符）；
+ *  config＝設定讀不懂或這家店沒設碼（不是手機的錯，前端不可刪憑證）；why＝config 的原因（log 用） */
+function authCheck_(token, cfg) {
   var p = String(token).split('.');
-  if (p.length !== 4 || p[0] !== 'v1' || !/^\d{1,12}$/.test(p[2]) || !/^[0-9a-f]{40}$/.test(p[3])) return null;
+  if (p.length !== 4 || p[0] !== 'v1' || !/^\d{1,12}$/.test(p[2]) || !/^[0-9a-f]{40}$/.test(p[3])) return { store: null, state: 'bad' };
   var store;
-  try { store = decodeURIComponent(p[1]); } catch (e) { return null; }
-  if (!codes.hasOwnProperty(store)) return null;
+  try { store = decodeURIComponent(p[1]); } catch (e) { return { store: null, state: 'bad' }; }
+  var known = store === AUTH_HQ || AUTH_STORES.indexOf(store) >= 0;
+  if (!cfg.codes.hasOwnProperty(store)) {
+    if (store !== AUTH_HQ && cfg.broken) return { store: null, state: 'config', why: cfg.broken };
+    if (known || cfg.broken) return { store: null, state: 'config', why: 'store-missing' };
+    return { store: null, state: 'bad' };
+  }
   // 比雜湊而不是直接比字串，不讓比對時間透露簽章內容
-  return authSha_(authSign_(p[1], p[2], codes[store])) === authSha_(p[3]) ? store : null;
+  return authSha_(authSign_(p[1], p[2], cfg.codes[store])) === authSha_(p[3]) ? { store: store, state: 'ok' } : { store: null, state: 'bad' };
 }
 
 function authIsLocal_(e) {
@@ -328,7 +357,12 @@ function authClean_(v) { return String(v === undefined ? '-' : v).replace(/[\r\n
 function authLog_(mode, action, reason, who, claimed) {
   console.log('mztloss-auth ' + (mode === 'enforce' ? 'blocked' : 'would-block') +
     ' action=' + authClean_(action) + ' reason=' + reason +
-    ' device=' + authClean_(who.store || '-') + ' claimed=' + authClean_(claimed || '-') + ' src=' + who.src);
+    ' device=' + authClean_(who.store || '-') + ' claimed=' + authClean_(claimed || '-') + ' src=' + who.src +
+    (who.local ? ' via=local' : ''));
+}
+
+function authLogConfig_(why, action, src) {
+  console.warn('mztloss-auth config-broken key=LOSS_STORE_PASSCODES why=' + why + ' action=' + authClean_(action) + ' src=' + src + '（值不印；修好設定並重啟後，手機上的啟用照常可用）');
 }
 
 /** 找某筆紀錄的店別；找不到＝null */
@@ -347,6 +381,7 @@ function authStoreOfLoss_(id) {
 /** 這個請求到了 enforce 會不會被擋：null＝放行；否則 {code, claimed} */
 function authDeny_(req, who) {
   if (!who.hasToken) return { code: 'NO_TOKEN' };
+  if (who.state === 'config') return { code: 'CONFIG_BROKEN' };
   if (!who.store) return { code: 'BAD_TOKEN' };
   if (who.store === AUTH_HQ) return null;
   if (req.action === 'addLoss' && req.records && req.records.length) {
@@ -366,37 +401,56 @@ function authDeny_(req, who) {
 function actAuthLogin_(req, e, mode) {
   var src = authSrc_(e);
   var cache = CacheService.getScriptCache();
-  var key = 'mztloss-authfail:' + src;
-  var fails = Number(cache.get(key)) || 0;
-  if (fails >= AUTH_FAIL_MAX) { console.log('mztloss-auth login-locked src=' + src); throw authErr_('LOCKED'); }
   var store = typeof req.store === 'string' ? req.store : '';
+  var srcKey = 'mztloss-authfail:' + src;
+  var srcFails = Number(cache.get(srcKey)) || 0;
+  if (srcFails >= AUTH_FAIL_SRC_MAX) { console.log('mztloss-auth login-locked scope=src src=' + src); throw authErr_('LOCKED', AUTH_MSG.LOCKED_SRC); }
   if (!store) throw authErr_('BAD_STORE');
-  var codes = authCodes_();
-  if (!codes.hasOwnProperty(store)) { console.log('mztloss-auth login-not-set store=' + authClean_(store) + ' src=' + src); throw authErr_('NOT_SET'); }
+  var stKey = srcKey + ':' + authSha_('mztloss-store|' + store).slice(0, 8);
+  var fails = Number(cache.get(stKey)) || 0;
+  if (fails >= AUTH_FAIL_MAX) { console.log('mztloss-auth login-locked scope=store store=' + authClean_(store) + ' src=' + src); throw authErr_('LOCKED'); }
+  var cfg = authCfg_();
+  if (store !== AUTH_HQ && cfg.broken) { authLogConfig_(cfg.broken, 'authLogin', src); throw authErr_('CONFIG_BROKEN'); }
+  if (!cfg.codes.hasOwnProperty(store)) { console.log('mztloss-auth login-not-set store=' + authClean_(store) + ' src=' + src); throw authErr_('NOT_SET'); }
   var code = typeof req.code === 'string' ? req.code.trim() : '';
-  if (!code || authSha_(code) !== authSha_(codes[store])) {
-    cache.put(key, String(fails + 1), AUTH_FAIL_SEC);
-    console.log('mztloss-auth login-fail store=' + authClean_(store) + ' src=' + src + ' fails=' + (fails + 1));
+  if (!code || authSha_(code) !== authSha_(cfg.codes[store])) {
+    cache.put(stKey, String(fails + 1), AUTH_FAIL_SEC);
+    cache.put(srcKey, String(srcFails + 1), AUTH_FAIL_SEC);
+    console.log('mztloss-auth login-fail store=' + authClean_(store) + ' src=' + src + ' fails=' + (fails + 1) + ' srcFails=' + (srcFails + 1));
     throw authErr_('BAD_CODE');
   }
-  cache.remove(key);
+  cache.remove(stKey);
+  cache.remove(srcKey);
   console.log('mztloss-auth login-ok store=' + authClean_(store) + ' src=' + src + ' mode=' + mode);
-  return { token: authIssue_(store, codes[store]), store: store, mode: mode };
+  return { token: authIssue_(store, cfg.codes[store]), store: store, mode: mode };
+}
+
+/** 本機路徑收到手機才會送的東西（憑證、啟用）＝經 Funnel 的請求被當成本機：本機放行暫停 6 小時 */
+function authTrip_(action, src) {
+  CacheService.getScriptCache().put(AUTH_TRIP_KEY, '1', AUTH_TRIP_SEC);
+  console.warn('mztloss-auth local-suspect action=' + authClean_(action) + ' src=' + src +
+    '（本機路徑收到手機憑證或啟用請求：Funnel 可能沒附真實來源；本機放行暫停 6 小時，營運系統代轉在 enforce 會被擋，請查 Funnel）');
 }
 
 function handleAuth_(req, e, mode) {
   var a = req.action;
-  if (a === 'authLogin') return actAuthLogin_(req, e, mode);
-  if (!AUTH_ACTIONS.hasOwnProperty(a) || authIsLocal_(e)) return handleCore_(req);   // ping、不認得的 action、本機代轉：照舊
+  var loopback = authIsLocal_(e);
   var hasToken = typeof req.auth === 'string' && req.auth !== '';
-  var who = { hasToken: hasToken, store: hasToken ? authVerify_(req.auth, authCodes_()) : null, src: authSrc_(e) };
+  if (loopback && (hasToken || a === 'authLogin')) authTrip_(a, authSrc_(e));
+  if (a === 'authLogin') return actAuthLogin_(req, e, mode);
+  if (!AUTH_ACTIONS.hasOwnProperty(a)) return handleCore_(req);   // ping、不認得的 action：照舊
+  if (loopback && !hasToken && authLocalTrust_() && !CacheService.getScriptCache().get(AUTH_TRIP_KEY)) return handleCore_(req);   // 本機代轉：照舊
+  var cfg = hasToken ? authCfg_() : null;
+  var chk = hasToken ? authCheck_(req.auth, cfg) : { store: null, state: 'none' };
+  var who = { hasToken: hasToken, store: chk.store, state: chk.state, src: authSrc_(e), local: loopback };
+  if (chk.state === 'config') authLogConfig_(chk.why, a, who.src);
   var deny = authDeny_(req, who);
   if (deny) {
     authLog_(mode, a, deny.code, who, deny.claimed);
     if (mode === 'enforce') throw authErr_(deny.code);
   }
   var out = handleCore_(req);
-  if (a === 'bootstrap') out.auth = { mode: mode, store: who.store || '' };
+  if (a === 'bootstrap') out.auth = { mode: mode, store: who.store || '', token: chk.state, src: loopback ? 'local' : 'remote' };
   if (a === 'listLoss' && who.store && who.store !== AUTH_HQ) {
     var mine = [], others = 0;
     for (var i = 0; i < out.records.length; i++) {

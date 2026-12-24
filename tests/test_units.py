@@ -4,13 +4,15 @@
 用法：python3 tests/test_units.py
 """
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-APP = ROOT / "src" / "app.js"
+# MZTLOSS_APP_JS＝改測別份 app.js（用來證明舊版過不了新測試）
+APP = Path(os.environ.get("MZTLOSS_APP_JS") or (ROOT / "src" / "app.js"))
 
 JS = r"""
 const {calc, auth, STORES} = require(APP_PATH);
@@ -185,7 +187,51 @@ eq('統計店別 log：照舊全部', A.storeChoices('log', '墨竹亭光復', S
 eq('統計店別 enforce 門市：只有自己', A.storeChoices('enforce', '墨竹亭金山', STORES), ['墨竹亭金山']);
 eq('統計店別 enforce 總部：全部', A.storeChoices('enforce', '*', STORES), [''].concat(STORES));
 eq('要重新啟用的錯誤', ['NO_TOKEN','BAD_TOKEN','STORE_MISMATCH','VOID_OTHER',undefined].map(A.needsLogin), [true,true,false,false,false]);
-console.log(JSON.stringify(out));
+
+// 第二輪（2026-12-24）：只有「確定無效」才刪憑證；設定壞掉、網路錯誤、伺服器錯誤一律不刪
+eq('R1 要不要刪憑證（錯誤代碼）', ['BAD_TOKEN','CONFIG_BROKEN','NO_TOKEN','STORE_MISMATCH','VOID_OTHER','LOCKED',undefined,''].map(A.dropsToken), [true,false,false,false,false,false,false,false]);
+eq('R1 設定壞掉也不開啟用畫面', A.needsLogin('CONFIG_BROKEN'), false);
+// 後端在設定壞掉的四種寫法（多逗號、少引號、空字串、不是物件）都回 token:'config'（後端那邊由 dzy-minikit 測試驗）
+for (const why of ['多逗號','少引號','空字串','不是物件']) {
+  eq('R1 開頁：設定壞掉（' + why + '）有憑證→不刪、不開啟用畫面、提示稍後再試', A.bootVerdict({mode:'log', store:'', token:'config', src:'remote'}, true), {drop:false, ask:false, config:true});
+}
+eq('R1 開頁：enforce 設定壞掉也不刪', A.bootVerdict({mode:'enforce', store:'', token:'config'}, true), {drop:false, ask:false, config:true});
+eq('R1 開頁：確定無效→刪、重新啟用', A.bootVerdict({mode:'log', store:'', token:'bad'}, true), {drop:true, ask:true, config:false});
+eq('R1 開頁：沒憑證→開啟用畫面、沒東西可刪', A.bootVerdict({mode:'log', store:'', token:'none'}, false), {drop:false, ask:true, config:false});
+eq('R1 開頁：有效→什麼都不做', A.bootVerdict({mode:'enforce', store:'墨竹亭光復', token:'ok'}, true), {drop:false, ask:false, config:false});
+eq('R1 開頁：後端沒給 token 欄（不明）→不刪', A.bootVerdict({mode:'log', store:''}, true), {drop:false, ask:true, config:false});
+eq('R1 設定修好後：同一張憑證回 ok→照常、不用重輸', A.bootVerdict({mode:'log', store:'墨竹亭金山', token:'ok'}, true).drop, false);
+
+// 第二輪：佇列最前面被店別檢查擋下→移到被擋清單，後面的照送，一筆都不刪
+eq('R4 哪些錯誤要移到被擋清單', ['STORE_MISMATCH','VOID_OTHER','NO_TOKEN','BAD_TOKEN','CONFIG_BROKEN','LOCKED',undefined].map(A.parks), [true,true,false,false,false,false,false]);
+async function drain(pending, blocked, reply) {   // 照 app.js flush 的規則：成功才 shift；parks→移到被擋清單接著送；其他失敗停住
+  const sent = [];
+  while (pending.length) {
+    const job = pending[0];
+    const r = reply(job);
+    if (r === 'ok') { sent.push(job.id); pending.shift(); continue; }
+    if (A.parks(r)) { blocked.push(A.parkEntry(pending.shift(), {code:r, message:'擋'}, 't')); continue; }
+    break;
+  }
+  return sent;
+}
+const J = (id, kind, st) => ({kind: kind || 'loss', id, rec: {id, 店別: st || '墨竹亭光復'}});
+const reply1 = (j) => j.rec && j.rec.店別 === '墨竹亭金山' ? 'STORE_MISMATCH' : j.id === 'v-x' ? 'VOID_OTHER' : 'ok';
+const q1 = [J('a', 'loss', '墨竹亭金山'), J('b'), J('v-x', 'void'), J('c')], b1 = [];
+const total1 = q1.length;
+drain(q1, b1, reply1).then((sent) => {
+  eq('R4 被擋的移走、本店的照送', [sent, q1.length, b1.map((b) => [b.job.id, b.code])], [['b','c'], 0, [['a','STORE_MISMATCH'],['v-x','VOID_OTHER']]]);
+  eq('R4 一筆都沒少（送出＋被擋＝原本筆數）', sent.length + b1.length + q1.length, total1);
+  eq('R4 畫面文字：幾筆、原因', A.blockedText(b1), '有 2 筆被擋下沒送出（1 筆是別家店的資料、1 筆要作廢的不是本店紀錄），資料都還在手機裡，請找主管');
+  eq('R4 沒被擋＝空字串（off 時同步列與以前相同）', [A.blockedText([]), A.blockedText(undefined)], ['', '']);
+  const back = A.unpark([J('d')], b1);
+  eq('R4 再試一次：被擋的照原順序放回最前面', back.map((j) => j.id), ['a','v-x','d']);
+  const q2 = [J('a', 'loss', '墨竹亭金山')], b2 = [];
+  return drain(q2, b2, () => 'NO_TOKEN').then((s2) => {
+    eq('R4 還沒啟用／網路錯誤：留在佇列原地、不移走', [s2, q2.length, b2.length], [[], 1, 0]);
+    console.log(JSON.stringify(out));
+  });
+});
 """
 
 
