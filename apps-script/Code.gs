@@ -232,7 +232,7 @@ function fmtDate_(v) {
  * 第二輪（2026-12-24 審查必修）：
  *   1. 通行碼設定讀不懂（不是 JSON、不是物件、空白）或憑證那家店沒設碼：回 CONFIG_BROKEN（不是 BAD_TOKEN），
  *      前端看到這個不刪手機上的憑證；伺服器 log 寫一行原因（不印值）。BAD_TOKEN 只留給「設定正常、這張憑證確定不對」。
- *   2. 連錯鎖定改成「來源＋店別」各 5 次；另有來源合計 8 次的上限（防一家一家輪流猜）。啟用成功清掉該來源的兩種計數。
+ *   2. 連錯鎖定改成「來源＋店別」各 5 次；另有來源合計 8 次的上限（防一家一家輪流猜）。啟用成功清掉該來源的全部計數。
  *   3. 本機直連放行（營運系統代轉）改成「不成立就擋」：要 LOSS_LOCAL_TRUST=on 才放行；
  *      本機路徑上一出現手機憑證或啟用請求＝「經 Funnel 的請求被當成本機」的證據 → 本機放行自動暫停 6 小時並寫 log。
  *      bootstrap 回的 auth.src（local／remote）給上線檢查用：從外網經 Funnel 送 bootstrap 一定要看到 remote。
@@ -419,7 +419,9 @@ function actAuthLogin_(req, e, mode) {
     console.log('mztloss-auth login-fail store=' + authClean_(store) + ' src=' + src + ' fails=' + (fails + 1) + ' srcFails=' + (srcFails + 1));
     throw authErr_('BAD_CODE');
   }
-  cache.remove(stKey);
+  // 成功＝這個來源的計數全清（合計與每家店；跟第一輪「成功就歸零」一樣，正常使用不會比第一輪更容易被鎖）
+  var all = AUTH_STORES.concat([AUTH_HQ, store]);
+  for (var i = 0; i < all.length; i++) cache.remove(srcKey + ':' + authSha_('mztloss-store|' + all[i]).slice(0, 8));
   cache.remove(srcKey);
   console.log('mztloss-auth login-ok store=' + authClean_(store) + ' src=' + src + ' mode=' + mode);
   return { token: authIssue_(store, cfg.codes[store]), store: store, mode: mode };
