@@ -202,6 +202,57 @@ eq('R1 開頁：有效→什麼都不做', A.bootVerdict({mode:'enforce', store:
 eq('R1 開頁：後端沒給 token 欄（不明）→不刪', A.bootVerdict({mode:'log', store:''}, true), {drop:false, ask:true, config:false});
 eq('R1 設定修好後：同一張憑證回 ok→照常、不用重輸', A.bootVerdict({mode:'log', store:'墨竹亭金山', token:'ok'}, true).drop, false);
 
+// 第三輪 D（2026-12-24）：畫面組 HTML 的地方一律跳脫（使用者輸入與後端回傳的文字）
+const M3 = require(APP_PATH), V = M3.view, ESC = M3.esc;
+eq('D esc 五個字元', ESC('<a href="x">&\'z'), '&lt;a href=&quot;x&quot;&gt;&amp;&#39;z');
+eq('D esc 一般文字原樣（含 undefined、數字，跟字串相接的結果一樣）', [ESC('雞胸肉 1.5 包'), ESC(undefined), ESC(null), ESC(1.5), ESC('')], ['雞胸肉 1.5 包', 'undefined', 'null', '1.5', '']);
+const LONG = '長'.repeat(250) + '<b>x</b>'.repeat(25) + 'y'.repeat(50);   // 500 字
+const PAYLOADS = ['<img src=x onerror=alert(1)>', '<script>alert(1)</script>', '"><svg onload=alert(1)>', "it's", 'say "hi"', 'back`tick`', 'A&B', '</td>', '🥩🔥耗損', LONG];
+const outsOf = (p) => {
+  const it = {品名:p, 品類:p, 單位:p, 單位成本:12, 停用:true}, it2 = {品名:p, 品類:p, 單位:p, 單位成本:12, 停用:false};
+  const r = {品名:p, 耗損量:p, 單位:p, 原因:p, 原因說明:p};
+  return { acItem: V.acItem(it), todayMain: V.todayMain(r), costMain: V.costMain(it), costMain2: V.costMain(it2),
+    subRankItem: V.subRankItem({名稱:p, 金額:5, 佔比:p, 筆數:p}), subRankRest: V.subRankItem({其餘:p, 金額:5, 佔比:1, 筆數:2}),
+    rankBody: V.rankBody({名稱:p, 金額:5, 佔比:p, 筆數:p, 明細:[1,2]}, 10, true, p), rankBody2: V.rankBody({名稱:p, 金額:5, 佔比:p, 筆數:p}, 0, false, ''),
+    moreButton: V.moreButton(p) };
+};
+const NEUTRAL = outsOf('Q');
+for (const p of PAYLOADS) {
+  const o = outsOf(p);
+  const bad = Object.keys(o).filter((k) => o[k].split(ESC(p)).join('Q') !== NEUTRAL[k]);   // 換回中性字＝同一個樣板：只多了跳脫後的字，沒有多出任何標籤或屬性
+  const raw = /[<>&"']/.test(p) ? Object.keys(o).filter((k) => o[k].indexOf(p) >= 0) : [];
+  eq('D 渲染函式 × ' + JSON.stringify(p.length > 30 ? p.slice(0, 12) + '…(' + p.length + ' 字)' : p) + '：只以跳脫後的形式出現', [bad, raw], [[], []]);
+}
+// 一般文字：組出來的 HTML 與 origin/main 的寫法逐字相同（下面是 origin/main 原本的組法，照抄）
+const OLD = {
+  acItem: (it) => '<span>' + it.品名 + '</span><small>' + it.品類 + ' · ' + calc.money(it.單位成本) + '/' + it.單位 + '</small>',
+  todayMain: (r) => '<div class="rec-name">' + r.品名 + '</div>' + '<div class="rec-sub">' + r.耗損量 + ' ' + r.單位 + ' · ' + r.原因 + (r.原因說明 ? '（' + r.原因說明 + '）' : '') + '</div>',
+  costMain: (it) => '<div class="rec-name">' + it.品名 + (it.停用 ? ' <span class="tag tag-off">已停用</span>' : '') + '</div>' + '<div class="rec-sub"><span class="tag">' + it.品類 + '</span>' + calc.money(it.單位成本) + ' / ' + it.單位 + '</div>',
+  subRankItem: (x) => { const rest = !!x.其餘; return '<div class="r-top"><span class="r-name">' + (rest ? '其餘 ' + x.其餘 + ' 項' : x.名稱) + '</span><span class="r-amt">' + calc.money(x.金額) + '</span></div>' + '<div class="r-sub">' + x.佔比 + '%　' + x.筆數 + ' 筆</div>'; },
+  rankBody: (r, top, canOpen, subLabel) => '<div class="r-top"><span class="r-name">' + r.名稱 + '</span><span class="r-amt">' + calc.money(r.金額) + '</span></div>' + '<div class="r-sub">' + r.佔比 + '%　' + r.筆數 + ' 筆' + (canOpen ? '<span class="r-hint">' + r.明細.length + ' 個' + subLabel + '</span>' : '') + '</div>' + '<div class="r-bar"><i style="width:' + (top ? Math.max(2, r.金額 / top * 100) : 0) + '%"></i></div>',
+  moreButton: (n) => '<button type="button" class="more">顯示全部 ' + n + ' 項</button>'
+};
+const NORMAL = [{品名:'雞胸肉', 品類:'肉類', 單位:'包', 單位成本:120, 停用:false}, {品名:'外帶紙盒（大）', 品類:'包材・耗材', 單位:'個', 單位成本:4.5, 停用:true}, {品名:'沒單位', 品類:'', 單位:undefined, 單位成本:0}];
+const NREC = [{品名:'雞胸肉', 耗損量:1.5, 單位:'包', 原因:'報廢', 原因說明:''}, {品名:'高麗菜', 耗損量:2, 單位:'顆', 原因:'其他', 原因說明:'掉在地上・撿不起來'}, {品名:'舊資料', 耗損量:0, 單位:'', 原因:undefined}];
+const NRANK = [{名稱:'肉類', 金額:1234.5, 佔比:81.1, 筆數:3, 明細:[1,2,3]}, {名稱:'（未填）', 金額:0, 佔比:0, 筆數:1, 明細:[]}];
+const same = [];
+NORMAL.forEach((it) => { same.push(V.acItem(it) === OLD.acItem(it), V.costMain(it) === OLD.costMain(it)); });
+NREC.forEach((r) => same.push(V.todayMain(r) === OLD.todayMain(r)));
+NRANK.forEach((r) => { same.push(V.rankBody(r, 1234.5, true, '品項') === OLD.rankBody(r, 1234.5, true, '品項'), V.rankBody(r, 0, false, '原因') === OLD.rankBody(r, 0, false, '原因'), V.subRankItem(r) === OLD.subRankItem(r)); });
+same.push(V.subRankItem({其餘:12, 金額:99, 佔比:3.4, 筆數:20}) === OLD.subRankItem({其餘:12, 金額:99, 佔比:3.4, 筆數:20}), V.moreButton(37) === OLD.moreButton(37));
+eq('D 一般文字：組出來的 HTML 與 origin/main 逐字相同（' + same.length + ' 組）', same.every(Boolean), true);
+
+// 第三輪 A-1：依身分移除；A-2：被擋清單裡已作廢的登記標成作廢
+const j1 = {kind:'loss', rec:{id:'x1'}}, j2 = {kind:'item', item:{品名:'豆腐'}}, j3 = {kind:'loss', rec:{id:'x3'}};
+const pq = [j1, j2, j3];
+eq('A-1 移掉的是剛送的那一筆（不是排第一的）', [A.drop(pq, j2), pq.map((j) => j.kind + (j.rec ? j.rec.id : ''))], [true, ['lossx1', 'lossx3']]);
+eq('A-1 找不到就什麼都不動', [A.drop(pq, {kind:'loss', rec:{id:'x1'}}), pq.length], [false, 2]);
+const bl = [{job:{kind:'loss', rec:{id:'v1', 作廢:false}}, code:'STORE_MISMATCH'}, {job:{kind:'loss', rec:{id:'v2', 作廢:false}}, code:'STORE_MISMATCH'}, {job:{kind:'void', id:'v1'}, code:'VOID_OTHER'}];
+eq('A-2 手機上作廢過的→被擋的登記也標作廢；沒作廢的不動', [A.markVoided(bl, [{id:'v1', 作廢:true}, {id:'v2', 作廢:false}]), bl[0].job.rec.作廢, bl[1].job.rec.作廢], [1, true, false]);
+eq('A-2 再標一次＝0（不重複算）', A.markVoided(bl, [{id:'v1', 作廢:true}]), 0);
+eq('A-2 同步列看得出已作廢', A.blockedText(bl), '有 3 筆被擋下沒送出（2 筆是別家店的資料、1 筆要作廢的不是本店紀錄），其中 1 筆已作廢（放行後仍是作廢），資料都還在手機裡，請找主管');
+eq('A-2 off：被擋清單是空的＝什麼都不改', [A.markVoided([], [{id:'v1', 作廢:true}]), A.markVoided(undefined, undefined)], [0, 0]);
+
 // 第二輪：佇列最前面被店別檢查擋下→移到被擋清單，後面的照送，一筆都不刪
 eq('R4 哪些錯誤要移到被擋清單', ['STORE_MISMATCH','VOID_OTHER','NO_TOKEN','BAD_TOKEN','CONFIG_BROKEN','LOCKED',undefined].map(A.parks), [true,true,false,false,false,false,false]);
 async function drain(pending, blocked, reply) {   // 照 app.js flush 的規則：成功才 shift；parks→移到被擋清單接著送；其他失敗停住

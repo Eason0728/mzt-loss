@@ -236,6 +236,12 @@ function fmtDate_(v) {
  *   3. 本機直連放行（營運系統代轉）改成「不成立就擋」：要 LOSS_LOCAL_TRUST=on 才放行；
  *      本機路徑上一出現手機憑證或啟用請求＝「經 Funnel 的請求被當成本機」的證據 → 本機放行自動暫停 6 小時並寫 log。
  *      bootstrap 回的 auth.src（local／remote）給上線檢查用：從外網經 Funnel 送 bootstrap 一定要看到 remote。
+ * 第三輪（2026-12-24 對抗審查）：
+ *   B. 啟用成功只清「這個來源＋這家店」的計數，來源合計扣掉這家店的次數（別家店錯的次數照樣算在合計裡）；
+ *      第二輪成功就全清，手上有一家店碼的人可以「錯 4 次別家＋對 1 次自己店」無限輪流猜。通行碼最短 8 字。
+ *   C-1. 本機放行暫停有正式的解除方法：暫停時 log 那一行印一組一次性的解除碼（clear=…，只在 mini 的 server.log 看得到），
+ *      本機送 {"action":"authLocalClear","clear":"<解除碼>"}（apps/mztloss/local-trust-clear.js 會自己從 log 找）才解除；
+ *      不帶 clear＝只查狀態。只收本機來的；off 時這個 action 跟以前一樣是「不認得的 action」。
  * 通行碼與憑證絕不回傳、絕不寫進 log；log 也不記 IP（只記雜湊前 8 碼）。 */
 
 var AUTH_HQ = '*';                       // 總部憑證的店別值：可看、可作廢全部店
@@ -244,7 +250,7 @@ var AUTH_STORES = ['墨竹亭光復', '墨竹亭金山', '墨竹亭六張犁', '
 var AUTH_FAIL_MAX = 5;                   // 同一來源、同一家店連錯 5 次
 var AUTH_FAIL_SRC_MAX = 8;               // 同一來源（不分店）合計錯 8 次
 var AUTH_FAIL_SEC = 900;                 // 鎖 15 分鐘（從最後一次錯起算）
-var AUTH_CODE_MIN = 6;                   // 通行碼至少 6 字，太短視同沒設
+var AUTH_CODE_MIN = 8;                   // 通行碼至少 8 字，太短視同沒設（第三輪由 6 提到 8；check-auth-env.js 同一個數字）
 var AUTH_TRIP_SEC = 21600;               // 本機放行自動暫停 6 小時（CacheService 上限）
 var AUTH_TRIP_KEY = 'mztloss-auth-local-suspect';
 
@@ -258,7 +264,9 @@ var AUTH_MSG = {
   LOCKED: '這家店的通行碼在這個網路連錯太多次，請 15 分鐘後再試；急著用可以先關掉 Wi-Fi、改用手機行動網路',
   LOCKED_SRC: '這個網路輸入通行碼錯太多次，請 15 分鐘後再試；急著用可以先關掉 Wi-Fi、改用手機行動網路',
   NOT_SET: '這家店還沒設定通行碼，請找主管',
-  BAD_STORE: '請先選店別'
+  BAD_STORE: '請先選店別',
+  LOCAL_ONLY: '這個動作只收 mini 本機送的請求',
+  BAD_CLEAR: '解除碼不對（要用 server.log 裡最新一行 local-suspect 的解除碼；用 apps/mztloss/local-trust-clear.js 會自己找）'
 };
 
 function authMode_() {
@@ -419,19 +427,44 @@ function actAuthLogin_(req, e, mode) {
     console.log('mztloss-auth login-fail store=' + authClean_(store) + ' src=' + src + ' fails=' + (fails + 1) + ' srcFails=' + (srcFails + 1));
     throw authErr_('BAD_CODE');
   }
-  // 成功＝這個來源的計數全清（合計與每家店；跟第一輪「成功就歸零」一樣，正常使用不會比第一輪更容易被鎖）
-  var all = AUTH_STORES.concat([AUTH_HQ, store]);
-  for (var i = 0; i < all.length; i++) cache.remove(srcKey + ':' + authSha_('mztloss-store|' + all[i]).slice(0, 8));
-  cache.remove(srcKey);
+  // 成功（第三輪 B）：只清「這個來源＋這家店」的計數，來源合計扣掉這家店錯的次數；別家店錯的次數照樣留在合計裡。
+  // 正常打錯幾次自己店的碼再打對＝合計回到原樣（不會比第二輪更容易被鎖）；錯別家店的次數不會因為自己店打對而消失。
+  if (fails > 0) {
+    cache.remove(stKey);
+    var left = Math.max(0, srcFails - fails);
+    if (left > 0) cache.put(srcKey, String(left), AUTH_FAIL_SEC); else cache.remove(srcKey);
+  }
   console.log('mztloss-auth login-ok store=' + authClean_(store) + ' src=' + src + ' mode=' + mode);
   return { token: authIssue_(store, cfg.codes[store]), store: store, mode: mode };
 }
 
-/** 本機路徑收到手機才會送的東西（憑證、啟用）＝經 Funnel 的請求被當成本機：本機放行暫停 6 小時 */
+/** 本機路徑收到手機才會送的東西（憑證、啟用）＝經 Funnel 的請求被當成本機（或有人在 mini 上對 127.0.0.1 送了帶 auth 的測試請求）：
+ *  本機放行暫停 6 小時。快取裡存的是一次性解除碼（暫停中再觸發沿用同一組、時間重算），印在 log 行尾給 mini 上的人解除用 */
 function authTrip_(action, src) {
-  CacheService.getScriptCache().put(AUTH_TRIP_KEY, '1', AUTH_TRIP_SEC);
-  console.warn('mztloss-auth local-suspect action=' + authClean_(action) + ' src=' + src +
-    '（本機路徑收到手機憑證或啟用請求：Funnel 可能沒附真實來源；本機放行暫停 6 小時，營運系統代轉在 enforce 會被擋，請查 Funnel）');
+  var cache = CacheService.getScriptCache();
+  var clear = String(cache.get(AUTH_TRIP_KEY) || '');
+  // 解除碼只用 a–p 十六個字母（128 位元）：執行器的 log 會把連續 8 位以上的數字遮成 ********，不能含數字
+  if (!/^[a-p]{32}$/.test(clear)) clear = String(Utilities.getUuid()).replace(/-/g, '').toLowerCase().replace(/[0-9]/g, function (d) { return 'ghijklmnop'.charAt(Number(d)); });
+  cache.put(AUTH_TRIP_KEY, clear, AUTH_TRIP_SEC);
+  console.warn('mztloss-auth local-suspect action=' + authClean_(action) + ' src=' + src + ' clear=' + clear +
+    '（本機路徑收到手機憑證或啟用請求：Funnel 可能沒附真實來源，或有人在 mini 上對 127.0.0.1 送了帶 auth 的請求；本機放行暫停 6 小時，營運系統代轉在 enforce 會被擋。' +
+    '確定是 mini 上自己測試造成的，照 AUTH-ROLLOUT.md「解除暫停」用 local-trust-clear.js 解除；不確定就查 Funnel）');
+}
+
+/** 解除本機放行暫停（C-1）：只收本機；不帶 clear＝查狀態；clear 要等於暫停時 log 印的那組 */
+function actAuthLocalClear_(req, e) {
+  if (!authIsLocal_(e)) throw authErr_('LOCAL_ONLY');
+  var cache = CacheService.getScriptCache();
+  var cur = String(cache.get(AUTH_TRIP_KEY) || '');
+  if (!cur) return { suspended: false, cleared: false };
+  if (typeof req.clear !== 'string' || req.clear === '') return { suspended: true, cleared: false };
+  if (authSha_(req.clear) !== authSha_(cur)) {
+    console.log('mztloss-auth local-suspect-clear-fail src=' + authSrc_(e));
+    throw authErr_('BAD_CLEAR');
+  }
+  cache.remove(AUTH_TRIP_KEY);
+  console.warn('mztloss-auth local-suspect-cleared src=' + authSrc_(e) + '（本機放行恢復；之後本機路徑再出現手機憑證或啟用請求會再暫停）');
+  return { suspended: false, cleared: true };
 }
 
 function handleAuth_(req, e, mode) {
@@ -440,6 +473,7 @@ function handleAuth_(req, e, mode) {
   var hasToken = typeof req.auth === 'string' && req.auth !== '';
   if (loopback && (hasToken || a === 'authLogin')) authTrip_(a, authSrc_(e));
   if (a === 'authLogin') return actAuthLogin_(req, e, mode);
+  if (a === 'authLocalClear') return actAuthLocalClear_(req, e);
   if (!AUTH_ACTIONS.hasOwnProperty(a)) return handleCore_(req);   // ping、不認得的 action：照舊
   if (loopback && !hasToken && authLocalTrust_() && !CacheService.getScriptCache().get(AUTH_TRIP_KEY)) return handleCore_(req);   // 本機代轉：照舊
   var cfg = hasToken ? authCfg_() : null;

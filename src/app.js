@@ -293,22 +293,84 @@ var auth = (function () {
   // 被擋清單 → 同步列文字（沒有被擋的＝空字串）
   function blockedText(blocked) {
     if (!blocked || !blocked.length) return '';
-    var mis = 0, voids = 0;
-    blocked.forEach(function (b) { if (b && b.code === 'VOID_OTHER') voids++; else mis++; });
+    var mis = 0, voids = 0, voided = 0;
+    blocked.forEach(function (b) {
+      if (b && b.code === 'VOID_OTHER') voids++; else mis++;
+      if (b && b.job && b.job.kind === 'loss' && b.job.rec && b.job.rec.作廢 === true) voided++;
+    });
     var why = [];
     if (mis) why.push(mis + ' 筆是別家店的資料');
     if (voids) why.push(voids + ' 筆要作廢的不是本店紀錄');
-    return '有 ' + blocked.length + ' 筆被擋下沒送出（' + why.join('、') + '），資料都還在手機裡，請找主管';
+    return '有 ' + blocked.length + ' 筆被擋下沒送出（' + why.join('、') + '）' +
+      (voided ? '，其中 ' + voided + ' 筆已作廢（放行後仍是作廢）' : '') + '，資料都還在手機裡，請找主管';
+  }
+  // 第三輪 A-1：送完一筆只移掉「剛送的那一筆」（依身分找），不是移掉排第一的；找不到就什麼都不動
+  function drop(list, job) {
+    var k = list ? list.indexOf(job) : -1;
+    if (k >= 0) list.splice(k, 1);
+    return k >= 0;
+  }
+  // 第三輪 A-2：手機上已作廢的紀錄，被擋清單裡它的登記也標成作廢（放行時以作廢送出，不會變回有效）。回傳改了幾筆
+  function markVoided(blocked, records) {
+    var voided = {}, n = 0;
+    (records || []).forEach(function (r) { if (r && r.作廢 === true) voided[r.id] = true; });
+    (blocked || []).forEach(function (b) {
+      var rec = b && b.job && b.job.kind === 'loss' && b.job.rec;
+      if (rec && voided[rec.id] && rec.作廢 !== true) { rec.作廢 = true; n++; }
+    });
+    return n;
   }
   // 再試一次／重新啟用成功：被擋的照原本順序放回佇列最前面；還是被擋就會再移回被擋清單（不會刪任何一筆）
   function unpark(pending, blocked) { return (blocked || []).map(function (b) { return b.job; }).concat(pending || []); }
   return { modeOf: modeOf, withToken: withToken, conflicts: conflicts, storeChoices: storeChoices, needsLogin: needsLogin,
-    dropsToken: dropsToken, bootVerdict: bootVerdict, parks: parks, parkEntry: parkEntry, blockedText: blockedText, unpark: unpark };
+    dropsToken: dropsToken, bootVerdict: bootVerdict, parks: parks, parkEntry: parkEntry, blockedText: blockedText, unpark: unpark,
+    drop: drop, markVoided: markVoided };
 })();
+
+/* ---------- view：把資料組成畫面用的 HTML（第三輪 D，2026-12-24） ----------
+ * 品名、品類、單位、原因、原因說明、耗損量、排行名稱都是使用者輸入或後端回傳的文字：一律先 esc() 再接進 HTML。
+ * esc() 只換 & < > " ' 五個字元；一般文字（沒有這五個字元）組出來的 HTML 跟以前一個字都不差（String(undefined) 也照舊是 "undefined"）。 */
+function esc(v) {
+  return String(v).replace(/[&<>"']/g, function (c) {
+    return c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;';
+  });
+}
+var view = {
+  // 登記頁：品名自動完成的一列
+  acItem: function (it) {
+    return '<span>' + esc(it.品名) + '</span><small>' + esc(it.品類) + ' · ' + esc(calc.money(it.單位成本)) + '/' + esc(it.單位) + '</small>';
+  },
+  // 登記頁：「今天這幾筆」的一列（作廢鈕另外用 DOM 做）
+  todayMain: function (r) {
+    return '<div class="rec-name">' + esc(r.品名) + '</div>' +
+      '<div class="rec-sub">' + esc(r.耗損量) + ' ' + esc(r.單位) + ' · ' + esc(r.原因) +
+      (r.原因說明 ? '（' + esc(r.原因說明) + '）' : '') + '</div>';
+  },
+  // 成本設定頁：品項的一列
+  costMain: function (it) {
+    return '<div class="rec-name">' + esc(it.品名) + (it.停用 ? ' <span class="tag tag-off">已停用</span>' : '') + '</div>' +
+      '<div class="rec-sub"><span class="tag">' + esc(it.品類) + '</span>' + esc(calc.money(it.單位成本)) + ' / ' + esc(it.單位) + '</div>';
+  },
+  // 統計頁：展開後下一層的一列（x.其餘＝「其餘 N 項」那列）
+  subRankItem: function (x) {
+    var rest = !!x.其餘;
+    return '<div class="r-top"><span class="r-name">' + (rest ? '其餘 ' + esc(x.其餘) + ' 項' : esc(x.名稱)) + '</span><span class="r-amt">' + esc(calc.money(x.金額)) + '</span></div>' +
+      '<div class="r-sub">' + esc(x.佔比) + '%　' + esc(x.筆數) + ' 筆</div>';
+  },
+  // 統計頁：排行的一列（條狀圖寬度是算出來的數字）
+  rankBody: function (r, top, canOpen, subLabel) {
+    return '<div class="r-top"><span class="r-name">' + esc(r.名稱) + '</span><span class="r-amt">' + esc(calc.money(r.金額)) + '</span></div>' +
+      '<div class="r-sub">' + esc(r.佔比) + '%　' + esc(r.筆數) + ' 筆' +
+      (canOpen ? '<span class="r-hint">' + esc(r.明細.length) + ' 個' + esc(subLabel) + '</span>' : '') + '</div>' +
+      '<div class="r-bar"><i style="width:' + (top ? Math.max(2, r.金額 / top * 100) : 0) + '%"></i></div>';
+  },
+  // 統計頁：「顯示全部 N 項」
+  moreButton: function (n) { return '<button type="button" class="more">顯示全部 ' + esc(n) + ' 項</button>'; }
+};
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { calc: calc, auth: auth, AUTH_HQ: AUTH_HQ, CATEGORIES: CATEGORIES, REASONS: REASONS,
-    STORE_NAME: STORE_NAME, STORES: STORES, STORE_LABEL: STORE_LABEL };
+    STORE_NAME: STORE_NAME, STORES: STORES, STORE_LABEL: STORE_LABEL, esc: esc, view: view };
 }
 
 /* ---------- 雲端設定 ---------- */
@@ -350,7 +412,8 @@ var store = {
 
 /* ---------- api：只負責送出與取回，不做任何計算 ---------- */
 var api = {
-  post: function (payload) {
+  // once（第三輪 A-3）：這一次改帶這張憑證（主管放行用的總部憑證，只在記憶體裡）；沒給＝照舊帶手機上存的
+  post: function (payload, once) {
     return new Promise(function (resolve, reject) {
       var done = false;
       var timer = setTimeout(function () {
@@ -359,7 +422,7 @@ var api = {
       fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },  // 用 text/plain 避開 CORS 預檢
-        body: JSON.stringify(auth.withToken(payload, store.get(store.K_AUTH)))   // 沒憑證＝原樣送
+        body: JSON.stringify(auth.withToken(payload, once || store.get(store.K_AUTH)))   // 沒憑證＝原樣送
       }).then(function (r) { return r.json(); }).then(function (j) {
         if (done) return;
         done = true; clearTimeout(timer);
@@ -370,7 +433,7 @@ var api = {
           if (code === 'MOVED' || code === 'READONLY') code = '系統搬家中，這筆先存在手機，稍後自動送出';
           var err = new Error(code);
           if (j && j.code) err.code = j.code;                  // 登入檢查擋下的（NO_TOKEN／BAD_TOKEN／STORE_MISMATCH…）
-          if (j && auth.needsLogin(j.code) && api.onLoginNeeded) api.onLoginNeeded(j.code);
+          if (j && auth.needsLogin(j.code) && api.onLoginNeeded && !once) api.onLoginNeeded(j.code);   // 借用的憑證被擋：不動手機上的
           reject(err);
         }
       }).catch(function (err) {
@@ -518,6 +581,12 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       authBusy = false;
       $('auth-go').textContent = '啟用這支手機';
       $('auth-code').value = '';
+      if (d.store === AUTH_HQ && blocked.length) {   // 第三輪 A-3：有被擋的資料時輸總部碼＝主管放行：總部憑證只用來送被擋的這幾筆，不存進手機，身分不變
+        if (d.mode) setAuthMode(d.mode);
+        closePick();
+        releaseBlocked(d.token);
+        return;
+      }
       store.set(store.K_AUTH, d.token);
       store.set(store.K_AUTH_STORE, d.store);
       if (d.mode) setAuthMode(d.mode);
@@ -598,13 +667,11 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     if (flushing || !pending.length) { syncUI(); return Promise.resolve(); }
     flushing = true;
     syncUI();
-    var job = pending[0], p;
-    if (job.kind === 'loss') p = api.post({ action: 'addLoss', records: [job.rec] });
-    else if (job.kind === 'void') p = api.post({ action: 'voidLoss', id: job.id });
-    else p = api.post({ action: 'saveItem', item: job.item });
+    var job = pending[0];
+    var p = api.post(jobPayload(job));
 
     return p.then(function () {
-      pending.shift();                    // 只有真的成功才移除
+      auth.drop(pending, job);            // 只有真的成功才移除；移的是剛送出的這一筆（第三輪 A-1：送出途中佇列可能被重排）
       store.saveQueue(pending);
       flushing = false;
       if (pending.length) return flush(silent);
@@ -612,7 +679,9 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     }).catch(function (err) {
       flushing = false;
       if (auth.parks(err && err.code)) {   // 別家店的資料／不是本店的作廢：移到被擋清單，後面本店的繼續送
-        blocked.push(auth.parkEntry(pending.shift(), err, new Date().toISOString()));
+        var had = auth.drop(pending, job);  // 依身分移（第三輪 A-1）；萬一已不在佇列，只要被擋清單裡也沒有就照樣收進來，一筆都不丟
+        if (had || !blocked.some(function (b) { return b.job === job; })) blocked.push(auth.parkEntry(job, err, new Date().toISOString()));
+        auth.markVoided(blocked, records);  // 第三輪 A-2：手機上已作廢的，被擋的登記也標作廢
         store.saveBlocked(blocked);         // 先存被擋清單再存佇列：中途當掉頂多重送一次（id 防重），不會少一筆
         store.saveQueue(pending);
         if (!silent) toast('有 1 筆被擋下、先移到旁邊：' + err.message, true);
@@ -622,6 +691,41 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       }
       syncUI();
       if (!silent) toast('上傳失敗：' + err.message, true);
+    });
+  }
+
+  function jobPayload(job) {
+    if (job.kind === 'loss') return { action: 'addLoss', records: [job.rec] };
+    if (job.kind === 'void') return { action: 'voidLoss', id: job.id };
+    return { action: 'saveItem', item: job.item };
+  }
+
+  // 第三輪 A-3：主管用總部碼放行。被擋清單照順序一筆一筆用借來的總部憑證送；成功的才移掉，沒送成的留在清單（一筆都不刪）。
+  // 不碰待送佇列（那邊照舊用手機自己的憑證送），也不存總部憑證：放完手機還是原本那家店，看得到的範圍跟放行前一樣。
+  var releasing = false;
+  function releaseBlocked(hqToken) {
+    if (releasing) return;
+    releasing = true;
+    auth.markVoided(blocked, records);   // 作廢過的以作廢送出（A-2）
+    store.saveBlocked(blocked);
+    var list = blocked.slice(), sent = 0, left = 0;
+    function step(i) {
+      if (i >= list.length) return Promise.resolve();
+      var b = list[i];
+      return api.post(jobPayload(b.job), hqToken).then(function () {
+        auth.drop(blocked, b); sent++;
+        store.saveBlocked(blocked);
+      }, function () { left++; }).then(function () { return step(i + 1); });
+    }
+    syncUI();
+    return step(0).then(function () {
+      releasing = false;
+      var who = store.get(store.K_AUTH_STORE);
+      var me = who === AUTH_HQ ? '總部' : who ? (STORE_LABEL[who] || who) : '還沒啟用';
+      syncUI();
+      if (left) toast('用總部碼送出 ' + sent + ' 筆，' + left + ' 筆沒送成（還在被擋清單，資料都在手機裡）', true);
+      else toast('已用總部碼送出被擋的 ' + sent + ' 筆；這支手機仍是「' + me + '」');
+      boot();
     });
   }
 
@@ -653,6 +757,11 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
         if (v.drop) { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }   // 後端確定這張憑證無效才刪
         if (who && who !== AUTH_HQ && who !== STORE_NAME) { applyStore(who); fillStoreSelect(); renderToday(); }    // 店別以憑證為準
         if (v.ask && $('store-pick').hidden) askAuth(m === 'log');
+        else if (m === 'log' && pickKind === 'auth' && !$('store-pick').hidden && $('auth-skip').hidden) {
+          // 第三輪 E：開頁時照手機記住的舊模式（enforce）畫了不能跳過的啟用畫面，後端其實已退回 log：補上「先跳過」，log 不擋任何手機
+          $('auth-skip').hidden = false;
+          $('auth-skip').textContent = store.get(store.K_AUTH) ? '取消' : '先跳過，之後再說';
+        }
         if (v.config) toast('耗損登記的系統設定有問題（不是手機的問題），手機上的啟用與資料都留著，請稍後再試', true);
       }
       items = d.items || [];
@@ -768,7 +877,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     ul.innerHTML = '';
     hits.forEach(function (it) {
       var li = document.createElement('li');
-      li.innerHTML = '<span>' + it.品名 + '</span><small>' + it.品類 + ' · ' + calc.money(it.單位成本) + '/' + it.單位 + '</small>';
+      li.innerHTML = view.acItem(it);
       li.addEventListener('mousedown', function (e) {
         e.preventDefault();
         $('f-name').value = it.品名;
@@ -856,9 +965,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       if (r.作廢) li.className = 'is-void';
       var main = document.createElement('div');
       main.className = 'rec-main';
-      main.innerHTML = '<div class="rec-name">' + r.品名 + '</div>' +
-        '<div class="rec-sub">' + r.耗損量 + ' ' + r.單位 + ' · ' + r.原因 +
-        (r.原因說明 ? '（' + r.原因說明 + '）' : '') + '</div>';
+      main.innerHTML = view.todayMain(r);
       var amt = document.createElement('div');
       amt.className = 'rec-amt';
       amt.textContent = calc.money(r.金額);
@@ -881,6 +988,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
           clearTimeout(timer);
           r.作廢 = true;            // 不刪列、不改原始數字，統計一律排除
           store.saveLoss(records);
+          if (auth.markVoided(blocked, records)) { store.saveBlocked(blocked); syncUI(); }   // 第三輪 A-2：這筆的登記還在被擋清單＝放行時以作廢送出
           enqueue({ kind: 'void', id: r.id });
           renderToday();
           toast('已作廢 ' + r.品名);
@@ -960,8 +1068,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       if (it.停用) li.className = 'is-off';
       var main = document.createElement('div');
       main.className = 'rec-main';
-      main.innerHTML = '<div class="rec-name">' + it.品名 + (it.停用 ? ' <span class="tag tag-off">已停用</span>' : '') + '</div>' +
-        '<div class="rec-sub"><span class="tag">' + it.品類 + '</span>' + calc.money(it.單位成本) + ' / ' + it.單位 + '</div>';
+      main.innerHTML = view.costMain(it);
       var edit = document.createElement('button');
       edit.className = 'item-act'; edit.type = 'button'; edit.textContent = '修改';
       edit.addEventListener('click', function () {
@@ -1032,9 +1139,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
       var li = document.createElement('li');
       var rest = !!x.其餘;
       if (rest) li.className = 'r-rest';
-      li.innerHTML =
-        '<div class="r-top"><span class="r-name">' + (rest ? '其餘 ' + x.其餘 + ' 項' : x.名稱) + '</span><span class="r-amt">' + calc.money(x.金額) + '</span></div>' +
-        '<div class="r-sub">' + x.佔比 + '%　' + x.筆數 + ' 筆</div>';
+      li.innerHTML = view.subRankItem(x);
       if (x.說明 && x.說明.length) {
         var nl = document.createElement('ul');
         nl.className = 'r-notes';
@@ -1064,11 +1169,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     shown.forEach(function (r) {
       var li = document.createElement('li');
       var canOpen = !!(subLabel && r.明細 && r.明細.length);
-      var body =
-        '<div class="r-top"><span class="r-name">' + r.名稱 + '</span><span class="r-amt">' + calc.money(r.金額) + '</span></div>' +
-        '<div class="r-sub">' + r.佔比 + '%　' + r.筆數 + ' 筆' +
-        (canOpen ? '<span class="r-hint">' + r.明細.length + ' 個' + subLabel + '</span>' : '') + '</div>' +
-        '<div class="r-bar"><i style="width:' + (top ? Math.max(2, r.金額 / top * 100) : 0) + '%"></i></div>';
+      var body = view.rankBody(r, top, canOpen, subLabel);
       if (!canOpen) {
         li.innerHTML = body;
       } else {
@@ -1093,7 +1194,7 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     });
     if (limit && list.length > limit) {
       var more = document.createElement('li');
-      more.innerHTML = '<button type="button" class="more">顯示全部 ' + list.length + ' 項</button>';
+      more.innerHTML = view.moreButton(list.length);
       more.querySelector('button').addEventListener('click', function () {
         itemRankOpen = true;
         renderStat();
