@@ -15,6 +15,14 @@
     <h2>這台裝置是哪一家門市？</h2>
     <p>選一次就好，之後不會再問。要改可以到「成本設定」頁。</p>
     <div id="pick-list"></div>
+    <div id="auth-box" hidden>
+      <p id="auth-for"></p>
+      <input id="auth-code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="通行碼">
+      <button type="button" id="auth-go" class="auth-go">啟用這支手機</button>
+      <button type="button" id="auth-back">換一家</button>
+    </div>
+    <p id="auth-msg" class="auth-msg" role="alert" hidden></p>
+    <button type="button" id="auth-skip" hidden>先跳過，之後再說</button>
   </div>
 </div>
 

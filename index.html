@@ -208,6 +208,12 @@ li.is-off{opacity:.55}
   background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:8px;
   padding:16px;margin-bottom:10px;cursor:pointer;text-align:left}
 .pick-box button:active{background:var(--green-soft);border-color:var(--green)}
+/* 啟用（只有後端開了登入檢查才會出現）。.pick-box button 是 display:block，[hidden] 要自己補回去 */
+.pick-box [hidden]{display:none}
+.pick-box input{display:block;width:100%;font-family:inherit;font-size:18px;padding:14px;margin-bottom:12px;
+  border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)}
+.pick-box .auth-go{background:var(--green);border-color:var(--green);color:#fff;text-align:center}
+.pick-box .auth-msg{color:#b3261e;font-size:15px;margin:4px 0 12px}
 
 .storebar{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);
   border-radius:var(--radius);padding:12px 13px;font-size:14px}
@@ -223,6 +229,14 @@ li.is-off{opacity:.55}
     <h2>這台裝置是哪一家門市？</h2>
     <p>選一次就好，之後不會再問。要改可以到「成本設定」頁。</p>
     <div id="pick-list"></div>
+    <div id="auth-box" hidden>
+      <p id="auth-for"></p>
+      <input id="auth-code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="通行碼">
+      <button type="button" id="auth-go" class="auth-go">啟用這支手機</button>
+      <button type="button" id="auth-back">換一家</button>
+    </div>
+    <p id="auth-msg" class="auth-msg" role="alert" hidden></p>
+    <button type="button" id="auth-skip" hidden>先跳過，之後再說</button>
   </div>
 </div>
 
@@ -400,7 +414,7 @@ li.is-off{opacity:.55}
   <p id="s-empty" class="empty">這段期間還沒有紀錄。</p>
 </section>
 
-<p class="ver">版本 2026-11-18 1452</p>
+<p class="ver">版本 2026-12-24 1429</p>
 </main>
 
 <div id="toast" class="toast" hidden></div>
@@ -648,8 +662,47 @@ var calc = (function () {
   };
 })();
 
+/* ---------- auth：登入與店別檢查（2026-12-24）的判斷，全部純函式 ----------
+ * 開關在後端（mini 的 LOSS_AUTH_MODE）；前端只看 bootstrap 回的 auth 欄：
+ * 沒有＝off，畫面與送出的內容跟以前一模一樣（手機也不會有憑證可帶）。 */
+var AUTH_HQ = '*';
+var auth = (function () {
+  function modeOf(data) {
+    var m = data && data.auth && data.auth.mode;
+    return m === 'log' || m === 'enforce' ? m : 'off';
+  }
+  // 有憑證才多帶 auth 欄；沒有就原物件照送
+  function withToken(payload, token) {
+    if (!token) return payload;
+    var out = {};
+    for (var k in payload) if (payload.hasOwnProperty(k)) out[k] = payload[k];
+    out.auth = token;
+    return out;
+  }
+  // 換成 target 店之前：待送佇列裡有幾筆是別家店的（那些換店後會被擋）。總部＝都能送
+  function conflicts(queue, records, target) {
+    var n = 0, first = '';
+    if (target === AUTH_HQ) return { n: 0, store: '' };
+    var storeOf = {};
+    (records || []).forEach(function (r) { storeOf[r.id] = r.店別; });
+    (queue || []).forEach(function (job) {
+      var s = job.kind === 'loss' ? (job.rec && job.rec.店別) : job.kind === 'void' ? storeOf[job.id] : undefined;
+      if (s !== undefined && s !== target) { n++; if (!first) first = s; }
+    });
+    return { n: n, store: first };
+  }
+  // 統計頁「看哪一家店」：enforce 時一般門市只看得到自己（後端也只回自己的）；其餘照舊＝全部＋各店
+  function storeChoices(mode, tokenStore, stores) {
+    if (mode === 'enforce' && tokenStore && tokenStore !== AUTH_HQ) return [tokenStore];
+    return [''].concat(stores);
+  }
+  // 這個錯誤是不是「要（重新）啟用」
+  function needsLogin(code) { return code === 'NO_TOKEN' || code === 'BAD_TOKEN'; }
+  return { modeOf: modeOf, withToken: withToken, conflicts: conflicts, storeChoices: storeChoices, needsLogin: needsLogin };
+})();
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { calc: calc, CATEGORIES: CATEGORIES, REASONS: REASONS,
+  module.exports = { calc: calc, auth: auth, AUTH_HQ: AUTH_HQ, CATEGORIES: CATEGORIES, REASONS: REASONS,
     STORE_NAME: STORE_NAME, STORES: STORES, STORE_LABEL: STORE_LABEL };
 }
 
@@ -677,7 +730,13 @@ var store = {
   queue: function () { return store.read(store.K_QUEUE); },
   saveQueue: function (v) { return store.write(store.K_QUEUE, v); },
   curStore: function () { try { return localStorage.getItem(store.K_STORE) || ''; } catch (e) { return ''; } },
-  setStore: function (v) { try { localStorage.setItem(store.K_STORE, v); return true; } catch (e) { return false; } }
+  setStore: function (v) { try { localStorage.setItem(store.K_STORE, v); return true; } catch (e) { return false; } },
+  // 裝置憑證（只在後端開了 log／enforce 之後才會有）
+  K_AUTH: 'mztloss.auth',
+  K_AUTH_STORE: 'mztloss.authStore',
+  K_AUTH_MODE: 'mztloss.authMode',
+  get: function (k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
+  set: function (k, v) { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); return true; } catch (e) { return false; } }
 };
 
 /* ---------- api：只負責送出與取回，不做任何計算 ---------- */
@@ -691,7 +750,7 @@ var api = {
       fetch(API_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },  // 用 text/plain 避開 CORS 預檢
-        body: JSON.stringify(payload)
+        body: JSON.stringify(auth.withToken(payload, store.get(store.K_AUTH)))   // 沒憑證＝原樣送
       }).then(function (r) { return r.json(); }).then(function (j) {
         if (done) return;
         done = true; clearTimeout(timer);
@@ -700,7 +759,10 @@ var api = {
           var code = (j && j.error) || '伺服器錯誤';
           // 搬家／維護中的回應：不顯示原始碼，工作留在待送佇列（只有成功才 shift）
           if (code === 'MOVED' || code === 'READONLY') code = '系統搬家中，這筆先存在手機，稍後自動送出';
-          reject(new Error(code));
+          var err = new Error(code);
+          if (j && j.code) err.code = j.code;                  // 登入檢查擋下的（NO_TOKEN／BAD_TOKEN／STORE_MISMATCH…）
+          if (j && auth.needsLogin(j.code) && api.onLoginNeeded) api.onLoginNeeded(j.code);
+          reject(err);
         }
       }).catch(function (err) {
         if (done) return;
@@ -741,7 +803,9 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     rankOpen = {};   // 成本設定頁換門市不會觸發 s-store 的 change，這條路要自己清
   }
 
+  var pickKind = '';   // 選店畫面目前是哪一種：'store'＝照舊選店、'auth'＝啟用
   function askStore(force) {
+    pickKind = 'store';
     var box = $('pick-list');
     box.innerHTML = '';
     STORES.forEach(function (name) {
@@ -766,16 +830,104 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     var el = $('s-store');
     if (!el) return;
     el.innerHTML = '';
-    var all = document.createElement('option');
-    all.value = ''; all.textContent = '全部門市';
-    el.appendChild(all);
-    STORES.forEach(function (name) {
+    auth.storeChoices(authMode, store.get(store.K_AUTH_STORE), STORES).forEach(function (name) {
       var o = document.createElement('option');
-      o.value = name; o.textContent = STORE_LABEL[name];
+      o.value = name; o.textContent = name === '' ? '全部門市' : STORE_LABEL[name];
       el.appendChild(o);
     });
     el.value = STORE_NAME;              // 預設看自己這家店
   }
+
+  /* --- 啟用（只有後端開了 log／enforce 才會出現；off 時這整段不會被呼叫） --- */
+  var authMode = store.get(store.K_AUTH_MODE) || 'off';
+  var PICK_HINT = '選一次就好，之後不會再問。要改可以到「成本設定」頁。';
+
+  function setAuthMode(m) {
+    if (m === authMode) return;
+    authMode = m;
+    store.set(store.K_AUTH_MODE, m === 'off' ? '' : m);
+    fillStoreSelect();
+  }
+
+  function authMsg(text) {
+    var el = $('auth-msg');
+    el.textContent = text || '';
+    el.hidden = !text;
+  }
+
+  // cancellable：log 模式（還沒強制）或手機已經啟用過（只是想換店）可以按「先跳過／取消」
+  function askAuth(cancellable) {
+    pickKind = 'auth';
+    var box = $('pick-list');
+    box.innerHTML = '';
+    $('auth-box').hidden = true;
+    authMsg('');
+    document.querySelector('#store-pick .pick-box > p').textContent = '選店別，再輸入店裡的通行碼。每支手機只要做一次。';
+    STORES.concat([AUTH_HQ]).forEach(function (name) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = name === AUTH_HQ ? '總部（主管用）' : STORE_LABEL[name];
+      b.addEventListener('click', function () {
+        var c = auth.conflicts(pending, records, name);
+        if (c.n) return authMsg('這支手機還有 ' + c.n + ' 筆「' + (STORE_LABEL[c.store] || c.store) + '」的資料沒送出：請先用那家店的通行碼啟用、送完再換店。');
+        authMsg('');
+        box.hidden = true;
+        $('auth-box').hidden = false;
+        $('auth-box').dataset.store = name;
+        $('auth-for').textContent = (name === AUTH_HQ ? '總部' : STORE_LABEL[name]) + '的通行碼';
+        $('auth-code').value = '';
+        $('auth-code').focus();
+      });
+      box.appendChild(b);
+    });
+    box.hidden = false;
+    var skip = $('auth-skip');
+    skip.hidden = !cancellable;
+    skip.textContent = store.get(store.K_AUTH) ? '取消' : '先跳過，之後再說';
+    $('store-pick').hidden = false;
+  }
+
+  function closePick() {
+    $('store-pick').hidden = true;
+    $('auth-box').hidden = true;
+    $('auth-skip').hidden = true;
+    $('pick-list').hidden = false;
+    authMsg('');
+    document.querySelector('#store-pick .pick-box > p').textContent = PICK_HINT;
+  }
+
+  var authBusy = false;
+  function doLogin() {
+    if (authBusy) return;
+    var name = $('auth-box').dataset.store;
+    var code = $('auth-code').value.trim();
+    if (!code) return authMsg('請輸入通行碼');
+    authBusy = true;
+    $('auth-go').textContent = '啟用中…';
+    api.post({ action: 'authLogin', store: name, code: code }).then(function (d) {
+      authBusy = false;
+      $('auth-go').textContent = '啟用這支手機';
+      $('auth-code').value = '';
+      store.set(store.K_AUTH, d.token);
+      store.set(store.K_AUTH_STORE, d.store);
+      if (d.mode) setAuthMode(d.mode);
+      closePick();
+      if (d.store === AUTH_HQ) { askStore(true); toast('已用總部身分啟用'); }   // 總部：再選這支手機平常記哪一家
+      else { applyStore(d.store); renderToday(); fillStoreSelect(); toast('已啟用：' + (STORE_LABEL[d.store] || d.store)); }
+      boot();
+    }).catch(function (err) {
+      authBusy = false;
+      $('auth-go').textContent = '啟用這支手機';
+      authMsg(err.message || '沒連上雲端，請再試一次');
+    });
+  }
+
+  // 任何一個請求被「還沒啟用／啟用失效」擋下：記住後端已經在擋，開啟用畫面
+  api.onLoginNeeded = function (code) {
+    if (code === 'BAD_TOKEN') { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }
+    setAuthMode('enforce');
+    if ($('store-pick').hidden || pickKind !== 'auth' || $('auth-skip').hidden === false) askAuth(false);
+  };
 
   /* --- 同步：待送佇列 --- */
   var flushing = false;
@@ -854,6 +1006,18 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     booting = true;
     syncUI();
     api.post({ action: 'bootstrap' }).then(function (d) {
+      var m = auth.modeOf(d);
+      setAuthMode(m);
+      if (m === 'off' && pickKind === 'auth' && !$('store-pick').hidden) {   // 後端關回 off：收掉啟用畫面，回到照舊
+        closePick();
+        if (STORES.indexOf(store.curStore()) < 0) askStore(false);
+      }
+      if (m !== 'off') {
+        var who = d.auth.store || '';
+        if (!who && store.get(store.K_AUTH)) { store.set(store.K_AUTH, ''); store.set(store.K_AUTH_STORE, ''); }   // 憑證失效
+        if (who && who !== AUTH_HQ && who !== STORE_NAME) { applyStore(who); fillStoreSelect(); renderToday(); }    // 店別以憑證為準
+        if (!who && $('store-pick').hidden) askAuth(m === 'log');
+      }
       items = d.items || [];
       store.saveItems(items);
       renderCost();
@@ -1132,7 +1296,17 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
     renderCost();
   });
 
-  $('change-store').addEventListener('click', function () { askStore(true); });
+  $('change-store').addEventListener('click', function () {
+    if (authMode === 'off') askStore(true);
+    else askAuth(authMode === 'log' || !!store.get(store.K_AUTH));
+  });
+  $('auth-go').addEventListener('click', doLogin);
+  $('auth-code').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); doLogin(); } });
+  $('auth-back').addEventListener('click', function () { $('auth-box').hidden = true; $('pick-list').hidden = false; authMsg(''); });
+  $('auth-skip').addEventListener('click', function () {
+    closePick();
+    if (!STORE_NAME || STORES.indexOf(store.curStore()) < 0) askStore(false);   // 跳過但這支手機還沒選過店：照舊選店
+  });
   $('c-search').addEventListener('input', renderCost);
 
   function renderCost() {
@@ -1355,8 +1529,10 @@ if (typeof document !== 'undefined') document.addEventListener('DOMContentLoaded
   document.body.dataset.page = 'log';   // 開頁預設在登記頁
 
   var saved = store.curStore();
-  if (saved && STORES.indexOf(saved) >= 0) applyStore(saved);
-  else askStore(false);
+  var hasSaved = !!saved && STORES.indexOf(saved) >= 0;
+  if (hasSaved) applyStore(saved);
+  if (authMode !== 'off' && !store.get(store.K_AUTH)) askAuth(authMode === 'log');   // 上次開頁時後端已經開了檢查、這支還沒啟用
+  else if (!hasSaved) askStore(false);
   fillStoreSelect();
 
   renderToday();

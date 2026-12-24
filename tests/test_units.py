@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / "src" / "app.js"
 
 JS = r"""
-const {calc} = require(APP_PATH);
+const {calc, auth, STORES} = require(APP_PATH);
 const out = [];
 const show = v => v === undefined ? '(undefined)' : v;   // JSON 表示不了 undefined，會把整個鍵丟掉
 const eq = (name, got, want) => out.push({name, got: show(got), want: show(want), ok: JSON.stringify(got) === JSON.stringify(want)});
@@ -163,6 +163,28 @@ eq('CSV 只有兩行', csv.split('\r\n').length, 2);
 
 // 顯示
 eq('金額格式', calc.money(1234.5), '$1,234.5');
+
+// 登入與店別檢查（2026-12-24）：off 時一切照舊
+const A = auth;
+const P0 = {action:'addLoss', records:[{id:'L-1'}]};
+eq('沒 auth 欄＝off', A.modeOf({items:[], meta:{}}), 'off');
+eq('auth.mode 不認得＝off', A.modeOf({auth:{mode:'zzz'}}), 'off');
+eq('log', A.modeOf({auth:{mode:'log', store:''}}), 'log');
+eq('enforce', A.modeOf({auth:{mode:'enforce', store:'墨竹亭光復'}}), 'enforce');
+eq('沒憑證：送出的物件原封不動', A.withToken(P0, '') === P0, true);
+eq('沒憑證：JSON 與以前逐字相同', JSON.stringify(A.withToken(P0, '')), '{"action":"addLoss","records":[{"id":"L-1"}]}');
+eq('有憑證：多帶 auth、不改原物件', [JSON.stringify(A.withToken(P0, 'v1.x')), P0.auth === undefined], ['{"action":"addLoss","records":[{"id":"L-1"}],"auth":"v1.x"}', true]);
+const Q = [{kind:'loss', rec:{id:'a', 店別:'墨竹亭金山'}}, {kind:'void', id:'b'}, {kind:'void', id:'zz'}, {kind:'item', item:{品名:'x'}}, {kind:'loss', rec:{id:'c', 店別:'墨竹亭光復'}}];
+const RR = [{id:'b', 店別:'墨竹亭金山'}, {id:'c', 店別:'墨竹亭光復'}];
+eq('換到光復前：金山的登記＋作廢各一筆會卡住', A.conflicts(Q, RR, '墨竹亭光復'), {n:2, store:'墨竹亭金山'});
+eq('換到金山前：光復那筆會卡住', A.conflicts(Q, RR, '墨竹亭金山'), {n:1, store:'墨竹亭光復'});
+eq('總部不卡', A.conflicts(Q, RR, '*'), {n:0, store:''});
+eq('佇列空不卡', A.conflicts([], RR, '墨竹亭光復'), {n:0, store:''});
+eq('統計店別 off：全部＋六店（與以前相同）', A.storeChoices('off', '', STORES), [''].concat(STORES));
+eq('統計店別 log：照舊全部', A.storeChoices('log', '墨竹亭光復', STORES), [''].concat(STORES));
+eq('統計店別 enforce 門市：只有自己', A.storeChoices('enforce', '墨竹亭金山', STORES), ['墨竹亭金山']);
+eq('統計店別 enforce 總部：全部', A.storeChoices('enforce', '*', STORES), [''].concat(STORES));
+eq('要重新啟用的錯誤', ['NO_TOKEN','BAD_TOKEN','STORE_MISMATCH','VOID_OTHER',undefined].map(A.needsLogin), [true,true,false,false,false]);
 console.log(JSON.stringify(out));
 """
 
