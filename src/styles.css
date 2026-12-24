@@ -198,6 +198,12 @@ li.is-off{opacity:.55}
   background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:8px;
   padding:16px;margin-bottom:10px;cursor:pointer;text-align:left}
 .pick-box button:active{background:var(--green-soft);border-color:var(--green)}
+/* 啟用（只有後端開了登入檢查才會出現）。.pick-box button 是 display:block，[hidden] 要自己補回去 */
+.pick-box [hidden]{display:none}
+.pick-box input{display:block;width:100%;font-family:inherit;font-size:18px;padding:14px;margin-bottom:12px;
+  border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)}
+.pick-box .auth-go{background:var(--green);border-color:var(--green);color:#fff;text-align:center}
+.pick-box .auth-msg{color:#b3261e;font-size:15px;margin:4px 0 12px}
 
 .storebar{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);
   border-radius:var(--radius);padding:12px 13px;font-size:14px}
